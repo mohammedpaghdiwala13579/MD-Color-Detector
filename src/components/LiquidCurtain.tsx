@@ -164,8 +164,8 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
       const canvas = canvasRef.current;
       if (canvas) {
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const w = window.innerWidth;
-        const h = window.innerHeight;
+        const w = canvas.parentElement?.clientWidth || window.innerWidth;
+        const h = canvas.parentElement?.clientHeight || window.innerHeight;
         const targetW = Math.max(1, Math.round(w * dpr));
         const targetH = Math.max(1, Math.round(h * dpr));
         if (canvas.width !== targetW || canvas.height !== targetH) {

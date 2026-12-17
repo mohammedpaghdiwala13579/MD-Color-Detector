@@ -7,17 +7,21 @@ export interface CenterSampleResult {
   confidence: number;
 }
 
+export const AUTO_LOCK_FOCUS_MS = 5000;
+
 export interface StabilizerState {
   smoothedRgb: RGB;
   lockedRgb: RGB;
   candidateSamples: RGB[];
   hasInitialReading: boolean;
+  focusStartedAtMs: number | null;
 }
 
 export interface StabilizerStepOutput {
   nextState: StabilizerState;
   displayRgb: RGB;
   shouldTriggerReveal: boolean;
+  shouldAutoLock: boolean;
 }
 
 /**
@@ -266,16 +270,19 @@ export function createInitialStabilizerState(): StabilizerState {
     lockedRgb: { r: 20, g: 27, b: 40 },
     candidateSamples: [],
     hasInitialReading: false,
+    focusStartedAtMs: null,
   };
 }
 
 /**
- * Tracks raw camera target samples and locks accurately onto a new object color
- * once 3 consecutive steady frames agree within perceptual OKLab tolerance.
+ * Tracks raw camera target samples, locks onto a new object color once
+ * 3 consecutive steady frames agree within perceptual OKLab tolerance,
+ * and signals auto-lock once the focused item remains steady for 5 seconds.
  */
 export function stepColorStabilizer(
   state: StabilizerState,
-  sampleRgb: RGB
+  sampleRgb: RGB,
+  nowMs: number = Date.now()
 ): StabilizerStepOutput {
   if (!state.hasInitialReading) {
     return {
@@ -284,12 +291,15 @@ export function stepColorStabilizer(
         lockedRgb: sampleRgb,
         candidateSamples: [],
         hasInitialReading: true,
+        focusStartedAtMs: nowMs,
       },
       displayRgb: sampleRgb,
       shouldTriggerReveal: true,
+      shouldAutoLock: false,
     };
   }
 
+  const focusStart = state.focusStartedAtMs ?? nowMs;
   const shiftFromLocked = computePerceptualDistance(sampleRgb, state.lockedRgb);
 
   // Hysteresis prevents jitter while allowing sensitive detection of nuanced shades
@@ -299,9 +309,11 @@ export function stepColorStabilizer(
         ...state,
         smoothedRgb: sampleRgb,
         candidateSamples: [],
+        focusStartedAtMs: focusStart,
       },
       displayRgb: state.lockedRgb,
       shouldTriggerReveal: false,
+      shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
     };
   }
 
@@ -330,9 +342,11 @@ export function stepColorStabilizer(
             lockedRgb: avgRgb,
             candidateSamples: [],
             hasInitialReading: true,
+            focusStartedAtMs: nowMs,
           },
           displayRgb: avgRgb,
           shouldTriggerReveal: true,
+          shouldAutoLock: false,
         };
       }
 
@@ -341,9 +355,11 @@ export function stepColorStabilizer(
           ...state,
           smoothedRgb: sampleRgb,
           candidateSamples: nextSamples,
+          focusStartedAtMs: focusStart,
         },
         displayRgb: state.lockedRgb,
         shouldTriggerReveal: false,
+        shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
       };
     }
   }
@@ -353,8 +369,10 @@ export function stepColorStabilizer(
       ...state,
       smoothedRgb: sampleRgb,
       candidateSamples: [sampleRgb],
+      focusStartedAtMs: focusStart,
     },
     displayRgb: state.lockedRgb,
     shouldTriggerReveal: false,
+    shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
   };
 }

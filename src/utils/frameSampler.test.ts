@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUTO_LOCK_FOCUS_MS,
   createInitialStabilizerState,
   extractDominantCenterColor,
   stepColorStabilizer,
@@ -72,18 +73,20 @@ test('extractDominantCenterColor handles empty buffer safely', () => {
 test('stepColorStabilizer triggers initial reveal and locks cleanly onto new settled object color', () => {
   let state = createInitialStabilizerState();
 
-  const step1 = stepColorStabilizer(state, { r: 30, g: 40, b: 50 });
+  const step1 = stepColorStabilizer(state, { r: 30, g: 40, b: 50 }, 1000);
   assert.equal(step1.shouldTriggerReveal, true);
+  assert.equal(step1.shouldAutoLock, false);
   state = step1.nextState;
 
-  const stepNoise = stepColorStabilizer(state, { r: 31, g: 41, b: 50 });
+  const stepNoise = stepColorStabilizer(state, { r: 31, g: 41, b: 50 }, 1100);
   assert.equal(stepNoise.shouldTriggerReveal, false);
+  assert.equal(stepNoise.shouldAutoLock, false);
   state = stepNoise.nextState;
 
   let triggered = false;
   let finalDisplay = state.lockedRgb;
   for (let i = 0; i < 5; i++) {
-    const res = stepColorStabilizer(state, { r: 234, g: 164, b: 32 });
+    const res = stepColorStabilizer(state, { r: 234, g: 164, b: 32 }, 1200 + i * 100);
     state = res.nextState;
     if (res.shouldTriggerReveal) {
       triggered = true;
@@ -92,4 +95,29 @@ test('stepColorStabilizer triggers initial reveal and locks cleanly onto new set
   }
   assert.equal(triggered, true);
   assert.deepEqual(finalDisplay, { r: 234, g: 164, b: 32 });
+});
+
+test('stepColorStabilizer auto-locks only after item stays focused for more than 5 seconds', () => {
+  let state = createInitialStabilizerState();
+  state = stepColorStabilizer(state, { r: 212, g: 46, b: 63 }, 1000).nextState;
+
+  // Before 5 seconds elapse on the focused item -> not locked yet
+  const beforeLock = stepColorStabilizer(state, { r: 213, g: 47, b: 63 }, 1000 + AUTO_LOCK_FOCUS_MS - 100);
+  assert.equal(beforeLock.shouldAutoLock, false);
+  state = beforeLock.nextState;
+
+  // At >= 5 seconds of steady focus -> auto-locks
+  const afterLock = stepColorStabilizer(state, { r: 211, g: 46, b: 64 }, 1000 + AUTO_LOCK_FOCUS_MS);
+  assert.equal(afterLock.shouldAutoLock, true);
+
+  // Switching to a new color before 5s resets the 5s focus timer
+  let switched = createInitialStabilizerState();
+  switched = stepColorStabilizer(switched, { r: 212, g: 46, b: 63 }, 1000).nextState;
+  for (let i = 0; i < 3; i++) {
+    switched = stepColorStabilizer(switched, { r: 26, g: 147, b: 111 }, 4000 + i * 100).nextState;
+  }
+  const justAfterSwitch = stepColorStabilizer(switched, { r: 26, g: 147, b: 111 }, 6500);
+  assert.equal(justAfterSwitch.shouldAutoLock, false);
+  const fiveSecAfterSwitch = stepColorStabilizer(switched, { r: 26, g: 147, b: 111 }, 9300);
+  assert.equal(fiveSecAfterSwitch.shouldAutoLock, true);
 });

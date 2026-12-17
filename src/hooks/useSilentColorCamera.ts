@@ -18,6 +18,8 @@ export type CameraStatus =
   | 'permission_denied'
   | 'unavailable';
 
+export type CameraFacingMode = 'user' | 'environment';
+
 export interface CameraDeviceOption {
   deviceId: string;
   label: string;
@@ -29,9 +31,11 @@ export interface SilentColorCameraState {
   color: DetectedColorInfo;
   revealCount: number;
   frozen: boolean;
+  facingMode: CameraFacingMode;
   cameras: CameraDeviceOption[];
   activeDeviceId: string | null;
   toggleFreeze: () => void;
+  toggleFacingMode: () => void;
   retryCamera: (deviceId?: string) => void;
   presentTestColor: (hex: string) => void;
 }
@@ -48,10 +52,12 @@ export function useSilentColorCamera(): SilentColorCameraState {
   const [color, setColor] = useState<DetectedColorInfo>(DEFAULT_COLOR);
   const [revealCount, setRevealCount] = useState<number>(0);
   const [frozen, setFrozen] = useState<boolean>(false);
+  const [facingMode, setFacingMode] = useState<CameraFacingMode>('user');
   const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
 
   const frozenRef = useRef<boolean>(false);
+  const facingModeRef = useRef<CameraFacingMode>('user');
   const streamRef = useRef<MediaStream | null>(null);
   const stabilizerRef = useRef<StabilizerState>(createInitialStabilizerState());
   const offscreenVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -61,6 +67,10 @@ export function useSilentColorCamera(): SilentColorCameraState {
   useEffect(() => {
     frozenRef.current = frozen;
   }, [frozen]);
+
+  useEffect(() => {
+    facingModeRef.current = facingMode;
+  }, [facingMode]);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -78,16 +88,20 @@ export function useSilentColorCamera(): SilentColorCameraState {
 
   const applySampleRgb = useCallback((rgb: RGB) => {
     if (frozenRef.current) return;
-    const step = stepColorStabilizer(stabilizerRef.current, rgb);
+    const step = stepColorStabilizer(stabilizerRef.current, rgb, performance.now());
     stabilizerRef.current = step.nextState;
     if (step.shouldTriggerReveal) {
       setColor(buildDetectedColorInfo(step.displayRgb));
       setRevealCount((c) => c + 1);
     }
+    if (step.shouldAutoLock) {
+      frozenRef.current = true;
+      setFrozen(true);
+    }
   }, []);
 
   const startCamera = useCallback(
-    async (preferredDeviceId?: string) => {
+    async (preferredDeviceId?: string, requestedFacing?: CameraFacingMode) => {
       stopStream();
 
       if (
@@ -103,30 +117,75 @@ export function useSilentColorCamera(): SilentColorCameraState {
       setStatus('starting');
       setErrorMessage(null);
 
-      try {
-        const videoConstraints: MediaTrackConstraints | boolean = preferredDeviceId
-          ? {
+      const targetFacing = requestedFacing ?? facingModeRef.current;
+
+      const acquireStream = async (): Promise<MediaStream> => {
+        if (preferredDeviceId) {
+          return navigator.mediaDevices.getUserMedia({
+            video: {
               deviceId: { exact: preferredDeviceId },
               width: { ideal: 640 },
               height: { ideal: 480 },
+            },
+            audio: false,
+          });
+        }
+
+        if (targetFacing === 'environment') {
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { exact: 'environment' },
+                width: { ideal: 640 },
+                height: { ideal: 480 },
+              },
+              audio: false,
+            });
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+              throw err;
             }
-          : {
+            // Fallback gracefully on single-camera Windows laptops or browsers without exact rear camera
+          }
+        }
+
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: targetFacing },
               width: { ideal: 640 },
               height: { ideal: 480 },
-            };
+            },
+            audio: false,
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+            throw err;
+          }
+          return navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+            },
+            audio: false,
+          });
+        }
+      };
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
-          audio: false,
-        });
+      try {
+        const stream = await acquireStream();
 
         streamRef.current = stream;
         streamStartTimeRef.current = performance.now();
 
         // Attach hidden 1x1 off-DOM-flow video element so Chromium/Edge on Windows
-        // continuously decodes live frames while showing ZERO visible camera preview
+        // and mobile Safari/Chrome continuously decode live frames while showing ZERO camera preview
         const video = document.createElement('video');
         video.setAttribute('aria-hidden', 'true');
+        video.setAttribute('playsinline', 'true');
+        video.setAttribute('webkit-playsinline', 'true');
         video.tabIndex = -1;
         video.playsInline = true;
         video.muted = true;
@@ -229,8 +288,26 @@ export function useSilentColorCamera(): SilentColorCameraState {
   }, [status, applySampleRgb]);
 
   const toggleFreeze = useCallback(() => {
-    setFrozen((prev) => !prev);
+    setFrozen((prev) => {
+      const next = !prev;
+      frozenRef.current = next;
+      if (!next) {
+        // Reset stabilizer so tapping to unlock immediately scans the next color cleanly
+        stabilizerRef.current = createInitialStabilizerState();
+      }
+      return next;
+    });
   }, []);
+
+  const toggleFacingMode = useCallback(() => {
+    const nextFacing: CameraFacingMode =
+      facingModeRef.current === 'environment' ? 'user' : 'environment';
+    facingModeRef.current = nextFacing;
+    setFacingMode(nextFacing);
+    frozenRef.current = false;
+    setFrozen(false);
+    void startCamera(undefined, nextFacing);
+  }, [startCamera]);
 
   const presentTestColor = useCallback((hex: string) => {
     const rgb = hexToRgb(hex);
@@ -241,6 +318,7 @@ export function useSilentColorCamera(): SilentColorCameraState {
       lockedRgb: rgb,
       candidateSamples: [],
       hasInitialReading: true,
+      focusStartedAtMs: performance.now(),
     };
     setColor(buildDetectedColorInfo(rgb));
     setRevealCount((c) => c + 1);
@@ -252,9 +330,11 @@ export function useSilentColorCamera(): SilentColorCameraState {
     color,
     revealCount,
     frozen,
+    facingMode,
     cameras,
     activeDeviceId,
     toggleFreeze,
+    toggleFacingMode,
     retryCamera: startCamera,
     presentTestColor,
   };
