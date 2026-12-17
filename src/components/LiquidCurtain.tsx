@@ -27,7 +27,7 @@ function drawLiquidFrame(
     pts.push({ x, y });
   }
 
-  const traceWaveCurve = (yOffset: number) => {
+  const traceClosedLiquidSheet = (yOffset: number) => {
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(width, 0);
@@ -43,56 +43,84 @@ function drawLiquidFrame(
     ctx.closePath();
   };
 
-  // Two-pass translucent edge shadow beneath the falling liquid front (fast on all GPUs)
-  traceWaveCurve(12);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.09)';
+  const traceWaveSpline = (yOffset: number) => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y + yOffset);
+    for (let i = 0; i < n - 1; i++) {
+      const curr = pts[i];
+      const next = pts[i + 1];
+      const midX = (curr.x + next.x) / 2;
+      const midY = (curr.y + next.y) / 2 + yOffset;
+      ctx.quadraticCurveTo(curr.x, curr.y + yOffset, midX, midY);
+    }
+    ctx.lineTo(pts[n - 1].x, pts[n - 1].y + yOffset);
+  };
+
+  // 1. Multi-tier contact ambient-occlusion shadow underneath the falling liquid lip
+  traceClosedLiquidSheet(16);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.06)';
   ctx.fill();
 
-  traceWaveCurve(5);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+  traceClosedLiquidSheet(8);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.11)';
   ctx.fill();
 
-  // Main single-color liquid body
-  traceWaveCurve(0);
+  traceClosedLiquidSheet(3);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+  ctx.fill();
+
+  // 2. Main single-color viscous liquid body
+  traceClosedLiquidSheet(0);
   ctx.fillStyle = hex;
   ctx.fill();
 
-  // Pinching surface-tension droplets falling ahead of drip tendrils
+  // 3. Soft internal subsurface laminar sheen band hugging behind the meniscus edge
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  traceWaveSpline(-10);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+  ctx.lineWidth = 14;
+  ctx.stroke();
+
+  // 4. Precision crisp glossy meniscus highlight along the advancing fluid crest
+  traceWaveSpline(-1.5);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+  ctx.restore();
+
+  // 5. Dynamically pinched teardrop droplets with velocity stretch & specular bead
   for (const drop of sim.droplets) {
     const dx = drop.x * width;
     const dy = drop.y * height;
+    const rx = drop.radius * 0.85;
+    const ry = drop.radius * drop.stretch;
+
+    // Subtle drop shadow
     ctx.beginPath();
-    ctx.ellipse(dx, dy, drop.radius * 0.9, drop.radius * 1.35, 0, 0, Math.PI * 2);
+    ctx.ellipse(dx, dy + 3, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.fill();
+
+    // Droplet body in exact target color
+    ctx.beginPath();
+    ctx.ellipse(dx, dy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fillStyle = hex;
     ctx.fill();
 
-    // Soft highlight bead on droplet
+    // Specular highlight bead
     ctx.beginPath();
     ctx.arc(
-      dx - drop.radius * 0.22,
-      dy - drop.radius * 0.35,
-      Math.max(1, drop.radius * 0.24),
+      dx - rx * 0.26,
+      dy - ry * 0.32,
+      Math.max(1, drop.radius * 0.26),
       0,
       Math.PI * 2
     );
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.26)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
     ctx.fill();
   }
-
-  // Glossy meniscus highlight along the leading liquid edge
-  ctx.beginPath();
-  ctx.moveTo(pts[0].x, pts[0].y - 1.5);
-  for (let i = 0; i < n - 1; i++) {
-    const curr = pts[i];
-    const next = pts[i + 1];
-    const midX = (curr.x + next.x) / 2;
-    const midY = (curr.y + next.y) / 2 - 1.5;
-    ctx.quadraticCurveTo(curr.x, curr.y - 1.5, midX, midY);
-  }
-  ctx.lineTo(pts[n - 1].x, pts[n - 1].y - 1.5);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
 }
 
 export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
@@ -125,7 +153,7 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
     lastStartedHexRef.current = targetHex;
     pouringRef.current = true;
     setPouring(true);
-    let sim = createLiquidSimulation(++seedRef.current, 64);
+    let sim = createLiquidSimulation(++seedRef.current, 128);
     let lastTime = performance.now();
 
     const tick = (now: number) => {
