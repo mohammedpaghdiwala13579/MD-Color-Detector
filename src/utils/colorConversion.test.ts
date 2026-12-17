@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FIGMA_COLOR_PALETTES,
+  FIGMA_PALETTE_CATEGORIES,
+  FIGMA_UNIQUE_HEX_COUNT,
+} from '../data/figmaPalettes';
+import {
   buildDetectedColorInfo,
   computePerceptualDistance,
   findClosestColorName,
@@ -12,8 +17,35 @@ import {
   rgbToOklch,
 } from './colorConversion';
 
-test('vast color palette contains at least 180 distinct named varieties', () => {
-  assert.ok(getPaletteSize() >= 180, `expected >= 180 colors, got ${getPaletteSize()}`);
+test('vast color palette contains at least 900 distinct named varieties', () => {
+  assert.ok(getPaletteSize() >= 900, `expected >= 900 colors, got ${getPaletteSize()}`);
+});
+
+test('extracted Figma color palettes dataset contains 1500+ valid palettes', () => {
+  assert.ok(
+    FIGMA_COLOR_PALETTES.length >= 1500,
+    `expected >= 1500 palettes, got ${FIGMA_COLOR_PALETTES.length}`
+  );
+  assert.ok(
+    FIGMA_PALETTE_CATEGORIES.length >= 40,
+    `expected >= 40 categories, got ${FIGMA_PALETTE_CATEGORIES.length}`
+  );
+  assert.ok(
+    FIGMA_UNIQUE_HEX_COUNT >= 4000,
+    `expected >= 4000 unique hexes, got ${FIGMA_UNIQUE_HEX_COUNT}`
+  );
+  const hexRe = /^#[0-9A-F]{6}$/;
+  for (const p of FIGMA_COLOR_PALETTES) {
+    assert.ok(p.name.length > 0);
+    assert.ok(p.colors.length >= 2);
+    for (const c of p.colors) {
+      assert.match(c, hexRe);
+    }
+  }
+  const names = new Set(FIGMA_COLOR_PALETTES.map((p) => p.name));
+  assert.ok(names.has('Garnet Sunrise'));
+  assert.ok(names.has('Royal Gemstone Dusk'));
+  assert.ok(names.has('Lilac Sage'));
 });
 
 test('rgbToHex and hexToRgb round-trip accurately', () => {
