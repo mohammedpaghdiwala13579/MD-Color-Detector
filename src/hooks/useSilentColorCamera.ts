@@ -1,0 +1,234 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  buildDetectedColorInfo,
+  hexToRgb,
+  type DetectedColorInfo,
+  type RGB,
+} from '../utils/colorConversion';
+import {
+  createInitialStabilizerState,
+  extractDominantCenterColor,
+  stepColorStabilizer,
+  type StabilizerState,
+} from '../utils/frameSampler';
+
+export type CameraStatus =
+  | 'starting'
+  | 'active'
+  | 'permission_denied'
+  | 'unavailable';
+
+export interface CameraDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+export interface SilentColorCameraState {
+  status: CameraStatus;
+  errorMessage: string | null;
+  color: DetectedColorInfo;
+  revealCount: number;
+  frozen: boolean;
+  cameras: CameraDeviceOption[];
+  activeDeviceId: string | null;
+  toggleFreeze: () => void;
+  retryCamera: (deviceId?: string) => void;
+  presentTestColor: (hex: string) => void;
+}
+
+const DEFAULT_COLOR: DetectedColorInfo = buildDetectedColorInfo({
+  r: 20,
+  g: 27,
+  b: 40,
+});
+
+export function useSilentColorCamera(): SilentColorCameraState {
+  const [status, setStatus] = useState<CameraStatus>('starting');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [color, setColor] = useState<DetectedColorInfo>(DEFAULT_COLOR);
+  const [revealCount, setRevealCount] = useState<number>(0);
+  const [frozen, setFrozen] = useState<boolean>(false);
+  const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
+  const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
+
+  const frozenRef = useRef<boolean>(false);
+  const streamRef = useRef<MediaStream | null>(null);
+  const stabilizerRef = useRef<StabilizerState>(createInitialStabilizerState());
+  const offscreenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    frozenRef.current = frozen;
+  }, [frozen]);
+
+  const stopStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (offscreenVideoRef.current) {
+      offscreenVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const applySampleRgb = useCallback((rgb: RGB) => {
+    if (frozenRef.current) return;
+    const step = stepColorStabilizer(stabilizerRef.current, rgb);
+    stabilizerRef.current = step.nextState;
+    if (step.shouldTriggerReveal) {
+      setColor(buildDetectedColorInfo(step.displayRgb));
+      setRevealCount((c) => c + 1);
+    }
+  }, []);
+
+  const startCamera = useCallback(
+    async (preferredDeviceId?: string) => {
+      stopStream();
+
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia
+      ) {
+        setStatus('unavailable');
+        setErrorMessage('Camera API is not available in this browser context.');
+        return;
+      }
+
+      setStatus('starting');
+      setErrorMessage(null);
+
+      try {
+        const videoConstraints: MediaTrackConstraints | boolean = preferredDeviceId
+          ? {
+              deviceId: { exact: preferredDeviceId },
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+            }
+          : {
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+            };
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false,
+        });
+
+        streamRef.current = stream;
+
+        // Keep video completely offscreen in memory — zero preview rendered in DOM
+        const video = offscreenVideoRef.current ?? document.createElement('video');
+        video.playsInline = true;
+        video.muted = true;
+        video.autoplay = true;
+        video.srcObject = stream;
+        offscreenVideoRef.current = video;
+
+        await video.play().catch(() => {
+          // Some browsers resolve play asynchronously once metadata loads
+        });
+
+        // Discover available cameras on Windows (e.g. integrated + USB webcam)
+        if (navigator.mediaDevices.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices
+            .filter((d) => d.kind === 'videoinput')
+            .map((d, idx) => ({
+              deviceId: d.deviceId,
+              label: d.label || `Camera ${idx + 1}`,
+            }));
+          setCameras(videoInputs);
+          const trackDeviceId = stream.getVideoTracks()[0]?.getSettings()?.deviceId ?? null;
+          setActiveDeviceId(trackDeviceId);
+        }
+
+        stabilizerRef.current = createInitialStabilizerState();
+        setStatus('active');
+      } catch (err) {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setStatus('permission_denied');
+          setErrorMessage(
+            'Camera permission was blocked. Allow camera access in your browser to detect object colors.'
+          );
+        } else {
+          setStatus('unavailable');
+          setErrorMessage(
+            'No active webcam detected. Connect a camera or test the detector with a sample object below.'
+          );
+        }
+      }
+    },
+    [stopStream]
+  );
+
+  // Start silent background capture immediately on mount
+  useEffect(() => {
+    void startCamera();
+    return () => stopStream();
+  }, [startCamera, stopStream]);
+
+  // Sample offscreen video frames at ~10 Hz when active
+  useEffect(() => {
+    if (status !== 'active') return;
+
+    const canvas = offscreenCanvasRef.current ?? document.createElement('canvas');
+    canvas.width = 96;
+    canvas.height = 72;
+    offscreenCanvasRef.current = canvas;
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    const intervalId = window.setInterval(() => {
+      if (frozenRef.current) return;
+      const video = offscreenVideoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const sample = extractDominantCenterColor(
+        imageData.data,
+        canvas.width,
+        canvas.height
+      );
+      if (sample.pixelCount > 0) {
+        applySampleRgb(sample.rgb);
+      }
+    }, 100);
+
+    return () => window.clearInterval(intervalId);
+  }, [status, applySampleRgb]);
+
+  const toggleFreeze = useCallback(() => {
+    setFrozen((prev) => !prev);
+  }, []);
+
+  const presentTestColor = useCallback((hex: string) => {
+    const rgb = hexToRgb(hex);
+    setFrozen(false);
+    frozenRef.current = false;
+    stabilizerRef.current = {
+      smoothedRgb: rgb,
+      lockedRgb: rgb,
+      candidateSamples: [],
+      hasInitialReading: true,
+    };
+    setColor(buildDetectedColorInfo(rgb));
+    setRevealCount((c) => c + 1);
+  }, []);
+
+  return {
+    status,
+    errorMessage,
+    color,
+    revealCount,
+    frozen,
+    cameras,
+    activeDeviceId,
+    toggleFreeze,
+    retryCamera: startCamera,
+    presentTestColor,
+  };
+}

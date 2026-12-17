@@ -1,0 +1,10 @@
+{
+  "name": "Remix nocamera",
+  "description": "Windows-compatible silent background camera color detector that reveals object colors and hex codes with smooth optical animations.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
