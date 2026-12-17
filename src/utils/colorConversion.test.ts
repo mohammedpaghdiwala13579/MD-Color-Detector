@@ -5,11 +5,16 @@ import {
   computePerceptualDistance,
   findClosestColorName,
   getContrastTextColor,
+  getPaletteSize,
   hexToRgb,
   rgbToHex,
   rgbToHsl,
   rgbToOklch,
 } from './colorConversion';
+
+test('vast color palette contains at least 180 distinct named varieties', () => {
+  assert.ok(getPaletteSize() >= 180, `expected >= 180 colors, got ${getPaletteSize()}`);
+});
 
 test('rgbToHex and hexToRgb round-trip accurately', () => {
   assert.equal(rgbToHex({ r: 212, g: 46, b: 63 }), '#D42E3F');
@@ -35,10 +40,14 @@ test('getContrastTextColor chooses dark text on bright colors and light text on 
   assert.equal(getContrastTextColor({ r: 20, g: 24, b: 34 }), '#F8FAFC');
 });
 
-test('findClosestColorName identifies common vivid and neutral tones', () => {
+test('findClosestColorName distinguishes subtle shade varieties accurately', () => {
   assert.equal(findClosestColorName({ r: 212, g: 46, b: 63 }), 'Cherry Red');
   assert.equal(findClosestColorName({ r: 29, g: 95, b: 214 }), 'Cobalt Blue');
   assert.equal(findClosestColorName({ r: 26, g: 147, b: 111 }), 'Emerald Green');
+  assert.equal(findClosestColorName({ r: 194, g: 116, b: 126 }), 'Dusty Rose');
+  assert.equal(findClosestColorName({ r: 32, g: 184, b: 184 }), 'Turquoise');
+  assert.equal(findClosestColorName({ r: 200, g: 90, b: 59 }), 'Terracotta');
+  assert.equal(findClosestColorName({ r: 146, g: 173, b: 104 }), 'Matcha');
 });
 
 test('computePerceptualDistance is 0 for identical colors and large for contrasting colors', () => {

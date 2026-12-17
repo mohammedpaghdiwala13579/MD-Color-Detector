@@ -1,3 +1,5 @@
+import { VAST_COLOR_PALETTE } from '../data/colorPalette';
+
 export interface RGB {
   r: number;
   g: number;
@@ -149,7 +151,7 @@ export function computePerceptualDistance(rgbA: RGB, rgbB: RGB): number {
 }
 
 /**
- * WCAG relative luminance contrast picker for text overlaid directly on a color swatch.
+ * WCAG relative luminance contrast picker for text overlaid directly on a color.
  */
 export function getContrastTextColor(rgb: RGB): '#0B0F17' | '#F8FAFC' {
   const lum =
@@ -165,60 +167,14 @@ interface NamedColorEntry {
   lab: { L: number; a: number; b: number };
 }
 
-const RAW_NAMED_COLORS: Array<[string, string]> = [
-  ['Pure Obsidian', '#0B0D12'],
-  ['Charcoal Black', '#1C1E24'],
-  ['Graphite Gray', '#343840'],
-  ['Slate Pewter', '#5A616E'],
-  ['Silver Mist', '#949BA6'],
-  ['Cool Ash', '#C2C7CF'],
-  ['Warm Alabaster', '#E6E2DA'],
-  ['Chalk White', '#F5F6F7'],
-  ['Crimson Red', '#B91C1C'],
-  ['Scarlet Vermilion', '#E03C31'],
-  ['Cherry Red', '#D42E3F'],
-  ['Coral Rose', '#F25F5C'],
-  ['Terracotta', '#C85A3B'],
-  ['Rust Sienna', '#9C4228'],
-  ['Burgundy Wine', '#6E1D2A'],
-  ['Blush Pink', '#F4A6B8'],
-  ['Magenta Rose', '#D9468F'],
-  ['Tangerine Orange', '#F26A21'],
-  ['Burnt Amber', '#C95D14'],
-  ['Warm Apricot', '#F6A56E'],
-  ['Marigold Gold', '#EAA420'],
-  ['Honey Ochre', '#C98A2C'],
-  ['Lemon Yellow', '#F2D63D'],
-  ['Buttercream', '#F3E5A8'],
-  ['Olive Moss', '#6B7A36'],
-  ['Sage Leaf', '#88A07E'],
-  ['Lime Chartreuse', '#8CC63F'],
-  ['Emerald Green', '#1A936F'],
-  ['Forest Pine', '#1F5A3D'],
-  ['Mint Seafoam', '#79D2B3'],
-  ['Jade Teal', '#168B8D'],
-  ['Deep Petrol', '#134E5E'],
-  ['Cyan Aqua', '#12B5CB'],
-  ['Sky Cerulean', '#3898EC'],
-  ['Cobalt Blue', '#1D5FD6'],
-  ['Royal Sapphire', '#1A3E99'],
-  ['Navy Midnight', '#14224A'],
-  ['Denim Slate', '#4A678C'],
-  ['Powder Periwinkle', '#8FA9D9'],
-  ['Indigo Iris', '#4F46E5'],
-  ['Royal Violet', '#7E3AF2'],
-  ['Plum Aubergine', '#59255E'],
-  ['Soft Lavender', '#B79CED'],
-  ['Espresso Brown', '#3E2723'],
-  ['Walnut Umber', '#6D4C41'],
-  ['Caramel Tan', '#B68052'],
-  ['Sandstone Beige', '#D8C3A5'],
-];
-
-const NAMED_COLORS: NamedColorEntry[] = RAW_NAMED_COLORS.map(([name, hex]) => {
+const NAMED_COLORS: NamedColorEntry[] = VAST_COLOR_PALETTE.map(([name, hex]) => {
   const rgb = hexToRgb(hex);
   return { name, rgb, lab: rgbToOklab(rgb) };
 });
+
+export function getPaletteSize(): number {
+  return NAMED_COLORS.length;
+}
 
 export function findClosestColorName(rgb: RGB): string {
   const target = rgbToOklab(rgb);
@@ -229,7 +185,8 @@ export function findClosestColorName(rgb: RGB): string {
     const dL = target.L - entry.lab.L;
     const da = target.a - entry.lab.a;
     const db = target.b - entry.lab.b;
-    const dist = dL * dL + da * da + db * db;
+    // Slightly emphasize chromaticity accuracy (a, b) so tinted shades stay distinct from grays
+    const dist = dL * dL * 0.85 + da * da * 1.15 + db * db * 1.15;
     if (dist < bestDist) {
       bestDist = dist;
       bestName = entry.name;

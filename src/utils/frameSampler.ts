@@ -21,12 +21,11 @@ export interface StabilizerStepOutput {
 }
 
 /**
- * Advanced OKLab density-peak dominant color extractor for a tight central target ROI.
- * - Focuses on the center 20% x 20% aperture where a held object sits.
- * - Applies Gaussian radial weighting strongest at the center crosshair.
- * - Rejects clipped white specular glare and crushed black shadows when valid surface pixels exist.
- * - Clusters pixels in perceptual OKLab space to isolate the dominant object surface
- *   even if background edges or fingers clip the outer perimeter of the ROI.
+ * Advanced multi-stage OKLab Mean-Shift color extractor for targeted camera capture:
+ *  1. Tight central focus aperture (center 20% x 20%) with sharp Gaussian radial kernel.
+ *  2. Specular blowout & crushed-shadow gating (preserving true white/black objects).
+ *  3. Fine 3D OKLab histogram peak seeding followed by 3 iterations of continuous
+ *     Mean-Shift mode convergence so bin boundaries never skew subtle shades.
  */
 export function extractDominantCenterColor(
   rgbaData: Uint8ClampedArray,
@@ -35,22 +34,22 @@ export function extractDominantCenterColor(
 ): CenterSampleResult {
   if (width <= 0 || height <= 0 || rgbaData.length < width * height * 4) {
     return {
-      rgb: { r: 20, g: 24, b: 33 },
+      rgb: { r: 20, g: 27, b: 40 },
       luminance: 0.1,
       pixelCount: 0,
       confidence: 0,
     };
   }
 
-  // Tight central target aperture (center 22% x 22%)
-  const xStart = Math.max(0, Math.floor(width * 0.39));
-  const xEnd = Math.min(width, Math.ceil(width * 0.61));
-  const yStart = Math.max(0, Math.floor(height * 0.39));
-  const yEnd = Math.min(height, Math.ceil(height * 0.61));
+  // Tight central target aperture (center 20% x 20%)
+  const xStart = Math.max(0, Math.floor(width * 0.4));
+  const xEnd = Math.min(width, Math.ceil(width * 0.6));
+  const yStart = Math.max(0, Math.floor(height * 0.4));
+  const yEnd = Math.min(height, Math.ceil(height * 0.6));
 
   const cx = (xStart + xEnd) / 2;
   const cy = (yStart + yEnd) / 2;
-  const sigmaSq = Math.max(1, Math.pow(Math.max(xEnd - xStart, yEnd - yStart) * 0.36, 2));
+  const sigmaSq = Math.max(1, Math.pow(Math.max(xEnd - xStart, yEnd - yStart) * 0.34, 2));
 
   interface SamplePixel {
     r: number;
@@ -103,9 +102,8 @@ export function extractDominantCenterColor(
 
       allSamples.push(pixel);
 
-      // Gate out clipped specular glare (bright + desaturated) and crushed shadows
-      const isSpecularGlare = luma > 246 && satRatio < 0.08;
-      const isCrushedShadow = luma < 8;
+      const isSpecularGlare = luma > 247 && satRatio < 0.07;
+      const isCrushedShadow = luma < 7;
       if (!isSpecularGlare && !isCrushedShadow) {
         filteredSamples.push(pixel);
       }
@@ -113,21 +111,20 @@ export function extractDominantCenterColor(
   }
 
   const activeSamples =
-    filteredSamples.length >= Math.max(8, allSamples.length * 0.25)
+    filteredSamples.length >= Math.max(6, allSamples.length * 0.22)
       ? filteredSamples
       : allSamples;
 
   if (activeSamples.length === 0) {
     return {
-      rgb: { r: 20, g: 24, b: 33 },
+      rgb: { r: 20, g: 27, b: 40 },
       luminance: 0.1,
       pixelCount: 0,
       confidence: 0,
     };
   }
 
-  // Perceptual 3D OKLab histogram binning to find the densest coherent object cluster
-  // L in [0..1] -> 10 bins, a & b in [-0.35..0.35] -> 14 bins
+  // Stage 1: Fine 3D OKLab histogram peak seeding (14 x 18 x 18 grid)
   const bins = new Map<
     string,
     {
@@ -136,23 +133,21 @@ export function extractDominantCenterColor(
       L: number;
       a: number;
       b: number;
-      pixels: SamplePixel[];
     }
   >();
 
   for (const p of activeSamples) {
-    const lBin = clamp(Math.floor(p.L * 10), 0, 9);
-    const aBin = clamp(Math.floor(((p.a + 0.35) / 0.7) * 14), 0, 13);
-    const bBin = clamp(Math.floor(((p.okb + 0.35) / 0.7) * 14), 0, 13);
+    const lBin = clamp(Math.floor(p.L * 14), 0, 13);
+    const aBin = clamp(Math.floor(((p.a + 0.36) / 0.72) * 18), 0, 17);
+    const bBin = clamp(Math.floor(((p.okb + 0.36) / 0.72) * 18), 0, 17);
     const key = `${lBin}:${aBin}:${bBin}`;
 
-    // Subtle chroma coherence boost prevents washed-out gray background bleed from winning over a centered object
-    const chromaBoost = 1 + clamp(p.chroma * 2.2, 0, 0.75);
+    const chromaBoost = 1 + clamp(p.chroma * 2.4, 0, 0.8);
     const score = p.weight * chromaBoost;
 
     let entry = bins.get(key);
     if (!entry) {
-      entry = { score: 0, weightSum: 0, L: 0, a: 0, b: 0, pixels: [] };
+      entry = { score: 0, weightSum: 0, L: 0, a: 0, b: 0 };
       bins.set(key, entry);
     }
     entry.score += score;
@@ -160,7 +155,6 @@ export function extractDominantCenterColor(
     entry.L += p.L * p.weight;
     entry.a += p.a * p.weight;
     entry.b += p.okb * p.weight;
-    entry.pixels.push(p);
   }
 
   let peakBin: {
@@ -179,19 +173,49 @@ export function extractDominantCenterColor(
 
   if (!peakBin || peakBin.weightSum <= 0) {
     return {
-      rgb: { r: 20, g: 24, b: 33 },
+      rgb: { r: 20, g: 27, b: 40 },
       luminance: 0.1,
       pixelCount: 0,
       confidence: 0,
     };
   }
 
-  const peakL = peakBin.L / peakBin.weightSum;
-  const peakA = peakBin.a / peakBin.weightSum;
-  const peakB = peakBin.b / peakBin.weightSum;
+  // Stage 2: 3 iterations of continuous Gaussian Mean-Shift mode convergence in OKLab
+  let modeL = peakBin.L / peakBin.weightSum;
+  let modeA = peakBin.a / peakBin.weightSum;
+  let modeB = peakBin.b / peakBin.weightSum;
 
-  // Mean-shift refinement: average all pixels within perceptual OKLab radius 0.085 of peak
-  const radiusSq = 0.085 * 0.085;
+  const bandwidthSq = 0.075 * 0.075;
+
+  for (let iter = 0; iter < 3; iter++) {
+    let shiftW = 0;
+    let sumL = 0;
+    let sumA = 0;
+    let sumB = 0;
+
+    for (const p of activeSamples) {
+      const dL = p.L - modeL;
+      const da = p.a - modeA;
+      const db = p.okb - modeB;
+      const distSq = dL * dL + da * da + db * db;
+      if (distSq <= bandwidthSq * 1.6) {
+        const kernelW = p.weight * Math.exp(-distSq / (2 * bandwidthSq));
+        shiftW += kernelW;
+        sumL += p.L * kernelW;
+        sumA += p.a * kernelW;
+        sumB += p.okb * kernelW;
+      }
+    }
+
+    if (shiftW > 0) {
+      modeL = sumL / shiftW;
+      modeA = sumA / shiftW;
+      modeB = sumB / shiftW;
+    }
+  }
+
+  // Stage 3: Final precision RGB centroid within tight converged OKLab mode radius
+  const finalRadiusSq = 0.068 * 0.068;
   let wTotal = 0;
   let rTotal = 0;
   let gTotal = 0;
@@ -200,22 +224,24 @@ export function extractDominantCenterColor(
   let inliers = 0;
 
   for (const p of activeSamples) {
-    const dL = p.L - peakL;
-    const da = p.a - peakA;
-    const db = p.okb - peakB;
-    if (dL * dL + da * da + db * db <= radiusSq) {
-      wTotal += p.weight;
-      rTotal += p.r * p.weight;
-      gTotal += p.g * p.weight;
-      bTotal += p.b * p.weight;
-      lumaTotal += p.luma * p.weight;
+    const dL = p.L - modeL;
+    const da = p.a - modeA;
+    const db = p.okb - modeB;
+    const distSq = dL * dL + da * da + db * db;
+    if (distSq <= finalRadiusSq) {
+      const w = p.weight * Math.exp(-distSq / (2 * finalRadiusSq));
+      wTotal += w;
+      rTotal += p.r * w;
+      gTotal += p.g * w;
+      bTotal += p.b * w;
+      lumaTotal += p.luma * w;
       inliers++;
     }
   }
 
   if (wTotal <= 0) {
     return {
-      rgb: { r: 20, g: 24, b: 33 },
+      rgb: { r: 20, g: 27, b: 40 },
       luminance: 0.1,
       pixelCount: 0,
       confidence: 0,
@@ -245,7 +271,7 @@ export function createInitialStabilizerState(): StabilizerState {
 
 /**
  * Tracks raw camera target samples and locks accurately onto a new object color
- * once 3 consecutive steady frames agree, avoiding color bleed from the previous object.
+ * once 3 consecutive steady frames agree within perceptual OKLab tolerance.
  */
 export function stepColorStabilizer(
   state: StabilizerState,
@@ -266,7 +292,8 @@ export function stepColorStabilizer(
 
   const shiftFromLocked = computePerceptualDistance(sampleRgb, state.lockedRgb);
 
-  if (shiftFromLocked < 8.0) {
+  // Hysteresis prevents jitter while allowing sensitive detection of nuanced shades
+  if (shiftFromLocked < 5.5) {
     return {
       nextState: {
         ...state,
