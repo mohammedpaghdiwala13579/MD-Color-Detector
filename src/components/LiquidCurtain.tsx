@@ -43,13 +43,14 @@ function drawLiquidFrame(
     ctx.closePath();
   };
 
-  // Subtle ambient shadow beneath the falling liquid front for depth
-  ctx.save();
-  ctx.filter = 'blur(12px)';
-  traceWaveCurve(8);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+  // Two-pass translucent edge shadow beneath the falling liquid front (fast on all GPUs)
+  traceWaveCurve(12);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.09)';
   ctx.fill();
-  ctx.restore();
+
+  traceWaveCurve(5);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+  ctx.fill();
 
   // Main single-color liquid body
   traceWaveCurve(0);
@@ -61,7 +62,7 @@ function drawLiquidFrame(
     const dx = drop.x * width;
     const dy = drop.y * height;
     ctx.beginPath();
-    ctx.ellipse(dx, dy, drop.radius * 0.88, drop.radius * 1.32, 0, 0, Math.PI * 2);
+    ctx.ellipse(dx, dy, drop.radius * 0.9, drop.radius * 1.35, 0, 0, Math.PI * 2);
     ctx.fillStyle = hex;
     ctx.fill();
 
@@ -74,7 +75,7 @@ function drawLiquidFrame(
       0,
       Math.PI * 2
     );
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.26)';
     ctx.fill();
   }
 
@@ -89,7 +90,7 @@ function drawLiquidFrame(
     ctx.quadraticCurveTo(curr.x, curr.y - 1.5, midX, midY);
   }
   ctx.lineTo(pts[n - 1].x, pts[n - 1].y - 1.5);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
   ctx.lineWidth = 2.5;
   ctx.stroke();
 }
@@ -104,6 +105,8 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const baseHexRef = useRef<string>(targetHex);
+  const lastStartedHexRef = useRef<string>(targetHex);
+  const pouringRef = useRef<boolean>(false);
   const seedRef = useRef<number>(1);
 
   useEffect(() => {
@@ -115,21 +118,12 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
       return;
     }
 
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    if (reducedMotion) {
-      setBaseHex(targetHex);
-      setPouring(false);
-      return;
+    if (pouringRef.current) {
+      setBaseHex(lastStartedHexRef.current);
     }
 
-    if (rafRef.current !== null) {
-      window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-
+    lastStartedHexRef.current = targetHex;
+    pouringRef.current = true;
     setPouring(true);
     let sim = createLiquidSimulation(++seedRef.current, 64);
     let lastTime = performance.now();
@@ -144,9 +138,11 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const w = window.innerWidth;
         const h = window.innerHeight;
-        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-          canvas.width = Math.round(w * dpr);
-          canvas.height = Math.round(h * dpr);
+        const targetW = Math.max(1, Math.round(w * dpr));
+        const targetH = Math.max(1, Math.round(h * dpr));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
         }
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -158,6 +154,7 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
       if (!sim.complete) {
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
+        pouringRef.current = false;
         setBaseHex(targetHex);
         setPouring(false);
         rafRef.current = null;
@@ -183,12 +180,10 @@ export const LiquidCurtain: React.FC<LiquidCurtainProps> = ({
       className="pointer-events-none fixed inset-0 overflow-hidden"
       style={{ backgroundColor: baseHex }}
     >
-      {pouring && (
-        <canvas
-          ref={canvasRef}
-          className="block h-full w-full"
-        />
-      )}
+      <canvas
+        ref={canvasRef}
+        className={pouring ? 'block h-full w-full' : 'hidden'}
+      />
     </div>
   );
 };

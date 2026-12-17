@@ -56,6 +56,7 @@ export function useSilentColorCamera(): SilentColorCameraState {
   const stabilizerRef = useRef<StabilizerState>(createInitialStabilizerState());
   const offscreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamStartTimeRef = useRef<number>(0);
 
   useEffect(() => {
     frozenRef.current = frozen;
@@ -68,6 +69,10 @@ export function useSilentColorCamera(): SilentColorCameraState {
     }
     if (offscreenVideoRef.current) {
       offscreenVideoRef.current.srcObject = null;
+      if (offscreenVideoRef.current.parentNode) {
+        offscreenVideoRef.current.parentNode.removeChild(offscreenVideoRef.current);
+      }
+      offscreenVideoRef.current = null;
     }
   }, []);
 
@@ -116,20 +121,32 @@ export function useSilentColorCamera(): SilentColorCameraState {
         });
 
         streamRef.current = stream;
+        streamStartTimeRef.current = performance.now();
 
-        // Keep video completely offscreen in memory — zero preview rendered in DOM
-        const video = offscreenVideoRef.current ?? document.createElement('video');
+        // Attach hidden 1x1 off-DOM-flow video element so Chromium/Edge on Windows
+        // continuously decodes live frames while showing ZERO visible camera preview
+        const video = document.createElement('video');
+        video.setAttribute('aria-hidden', 'true');
+        video.tabIndex = -1;
         video.playsInline = true;
         video.muted = true;
         video.autoplay = true;
+        video.style.position = 'fixed';
+        video.style.left = '-9999px';
+        video.style.top = '0';
+        video.style.width = '1px';
+        video.style.height = '1px';
+        video.style.opacity = '0';
+        video.style.pointerEvents = 'none';
+        document.body.appendChild(video);
+
         video.srcObject = stream;
         offscreenVideoRef.current = video;
 
         await video.play().catch(() => {
-          // Some browsers resolve play asynchronously once metadata loads
+          // Will resume once metadata loads
         });
 
-        // Discover available cameras on Windows (e.g. integrated + USB webcam)
         if (navigator.mediaDevices.enumerateDevices) {
           const devices = await navigator.mediaDevices.enumerateDevices();
           const videoInputs = devices
@@ -169,7 +186,7 @@ export function useSilentColorCamera(): SilentColorCameraState {
     return () => stopStream();
   }, [startCamera, stopStream]);
 
-  // Sample offscreen video frames at ~10 Hz when active
+  // Sample hidden video frames at ~10 Hz when active
   useEffect(() => {
     if (status !== 'active') return;
 
@@ -185,6 +202,9 @@ export function useSilentColorCamera(): SilentColorCameraState {
       if (frozenRef.current) return;
       const video = offscreenVideoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+      if (video.paused) {
+        void video.play().catch(() => {});
+      }
 
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -193,6 +213,13 @@ export function useSilentColorCamera(): SilentColorCameraState {
         canvas.width,
         canvas.height
       );
+
+      // Skip initial black shutter-warmup frames during first 500ms
+      const elapsedSinceStart = performance.now() - streamStartTimeRef.current;
+      if (elapsedSinceStart < 500 && sample.luminance < 0.02) {
+        return;
+      }
+
       if (sample.pixelCount > 0) {
         applySampleRgb(sample.rgb);
       }

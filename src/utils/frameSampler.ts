@@ -279,40 +279,46 @@ export function stepColorStabilizer(
   }
 
   const prevCandidates = state.candidateSamples;
-  const lastCandidate =
-    prevCandidates.length > 0 ? prevCandidates[prevCandidates.length - 1] : null;
+  if (prevCandidates.length > 0) {
+    const pCount = prevCandidates.length;
+    const meanCandidate: RGB = {
+      r: Math.round(prevCandidates.reduce((s, c) => s + c.r, 0) / pCount),
+      g: Math.round(prevCandidates.reduce((s, c) => s + c.g, 0) / pCount),
+      b: Math.round(prevCandidates.reduce((s, c) => s + c.b, 0) / pCount),
+    };
 
-  if (lastCandidate && computePerceptualDistance(sampleRgb, lastCandidate) < 4.5) {
-    const nextSamples = [...prevCandidates, sampleRgb];
-    if (nextSamples.length >= 4) {
-      const count = nextSamples.length;
-      const avgRgb: RGB = {
-        r: Math.round(nextSamples.reduce((s, c) => s + c.r, 0) / count),
-        g: Math.round(nextSamples.reduce((s, c) => s + c.g, 0) / count),
-        b: Math.round(nextSamples.reduce((s, c) => s + c.b, 0) / count),
-      };
+    if (computePerceptualDistance(sampleRgb, meanCandidate) < 7.0) {
+      const nextSamples = [...prevCandidates, sampleRgb];
+      if (nextSamples.length >= 3) {
+        const count = nextSamples.length;
+        const avgRgb: RGB = {
+          r: Math.round(nextSamples.reduce((s, c) => s + c.r, 0) / count),
+          g: Math.round(nextSamples.reduce((s, c) => s + c.g, 0) / count),
+          b: Math.round(nextSamples.reduce((s, c) => s + c.b, 0) / count),
+        };
+
+        return {
+          nextState: {
+            smoothedRgb: avgRgb,
+            lockedRgb: avgRgb,
+            candidateSamples: [],
+            hasInitialReading: true,
+          },
+          displayRgb: avgRgb,
+          shouldTriggerReveal: true,
+        };
+      }
 
       return {
         nextState: {
-          smoothedRgb: avgRgb,
-          lockedRgb: avgRgb,
-          candidateSamples: [],
-          hasInitialReading: true,
+          ...state,
+          smoothedRgb: sampleRgb,
+          candidateSamples: nextSamples,
         },
-        displayRgb: avgRgb,
-        shouldTriggerReveal: true,
+        displayRgb: state.lockedRgb,
+        shouldTriggerReveal: false,
       };
     }
-
-    return {
-      nextState: {
-        ...state,
-        smoothedRgb: sampleRgb,
-        candidateSamples: nextSamples,
-      },
-      displayRgb: state.lockedRgb,
-      shouldTriggerReveal: false,
-    };
   }
 
   return {
