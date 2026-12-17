@@ -8,13 +8,18 @@ export interface CenterSampleResult {
 }
 
 export const AUTO_LOCK_FOCUS_MS = 5000;
+export const REVEAL_COOLDOWN_MS = 1600;
+export const INITIAL_SETTLE_FRAMES = 5;
+export const SWITCH_SETTLE_FRAMES = 7;
 
 export interface StabilizerState {
   smoothedRgb: RGB;
   lockedRgb: RGB;
+  lastRawRgb: RGB | null;
   candidateSamples: RGB[];
   hasInitialReading: boolean;
   focusStartedAtMs: number | null;
+  lastRevealAtMs: number | null;
 }
 
 export interface StabilizerStepOutput {
@@ -22,6 +27,55 @@ export interface StabilizerStepOutput {
   displayRgb: RGB;
   shouldTriggerReveal: boolean;
   shouldAutoLock: boolean;
+}
+
+/**
+ * Computes exposure-resilient weighted perceptual distance (~0..100).
+ * Slightly damps pure lightness drift (auto-exposure flicker) while keeping
+ * chromatic hue/saturation differences crisp and sensitive.
+ */
+function computeFocusDistance(a: RGB, b: RGB): number {
+  const labA = rgbToOklab(a);
+  const labB = rgbToOklab(b);
+  const dL = (labA.L - labB.L) * 0.72;
+  const da = (labA.a - labB.a) * 1.18;
+  const db = (labA.b - labB.b) * 1.18;
+  return Math.sqrt(dL * dL + da * da + db * db) * 100;
+}
+
+/**
+ * Computes an outlier-resistant trimmed mean RGB across settled candidate frames.
+ */
+function computeTrimmedMeanRgb(samples: RGB[]): RGB {
+  if (samples.length === 0) {
+    return { r: 20, g: 27, b: 40 };
+  }
+  if (samples.length <= 2) {
+    const n = samples.length;
+    return {
+      r: Math.round(samples.reduce((s, c) => s + c.r, 0) / n),
+      g: Math.round(samples.reduce((s, c) => s + c.g, 0) / n),
+      b: Math.round(samples.reduce((s, c) => s + c.b, 0) / n),
+    };
+  }
+
+  const avgR = samples.reduce((s, c) => s + c.r, 0) / samples.length;
+  const avgG = samples.reduce((s, c) => s + c.g, 0) / samples.length;
+  const avgB = samples.reduce((s, c) => s + c.b, 0) / samples.length;
+  const roughMean: RGB = { r: avgR, g: avgG, b: avgB };
+
+  // Drop the farthest outlier frame(s) from the cluster center
+  const ranked = [...samples].sort(
+    (x, y) => computePerceptualDistance(x, roughMean) - computePerceptualDistance(y, roughMean)
+  );
+  const trimCount = samples.length >= 6 ? samples.length - 2 : samples.length - 1;
+  const kept = ranked.slice(0, trimCount);
+
+  return {
+    r: Math.round(kept.reduce((s, c) => s + c.r, 0) / kept.length),
+    g: Math.round(kept.reduce((s, c) => s + c.g, 0) / kept.length),
+    b: Math.round(kept.reduce((s, c) => s + c.b, 0) / kept.length),
+  };
 }
 
 /**
@@ -53,7 +107,7 @@ export function extractDominantCenterColor(
 
   const cx = (xStart + xEnd) / 2;
   const cy = (yStart + yEnd) / 2;
-  const sigmaSq = Math.max(1, Math.pow(Math.max(xEnd - xStart, yEnd - yStart) * 0.34, 2));
+  const sigmaSq = Math.max(1, Math.pow(Math.max(xEnd - xStart, yEnd - yStart) * 0.3, 2));
 
   interface SamplePixel {
     r: number;
@@ -106,8 +160,8 @@ export function extractDominantCenterColor(
 
       allSamples.push(pixel);
 
-      const isSpecularGlare = luma > 247 && satRatio < 0.07;
-      const isCrushedShadow = luma < 7;
+      const isSpecularGlare = luma > 246 && satRatio < 0.08;
+      const isCrushedShadow = luma < 8;
       if (!isSpecularGlare && !isCrushedShadow) {
         filteredSamples.push(pixel);
       }
@@ -146,7 +200,8 @@ export function extractDominantCenterColor(
     const bBin = clamp(Math.floor(((p.okb + 0.36) / 0.72) * 18), 0, 17);
     const key = `${lBin}:${aBin}:${bBin}`;
 
-    const chromaBoost = 1 + clamp(p.chroma * 2.4, 0, 0.8);
+    // Gentle chromaticity preference so centered neutrals stay accurate
+    const chromaBoost = 1 + clamp(p.chroma * 0.65, 0, 0.22);
     const score = p.weight * chromaBoost;
 
     let entry = bins.get(key);
@@ -189,7 +244,7 @@ export function extractDominantCenterColor(
   let modeA = peakBin.a / peakBin.weightSum;
   let modeB = peakBin.b / peakBin.weightSum;
 
-  const bandwidthSq = 0.075 * 0.075;
+  const bandwidthSq = 0.068 * 0.068;
 
   for (let iter = 0; iter < 3; iter++) {
     let shiftW = 0;
@@ -202,7 +257,7 @@ export function extractDominantCenterColor(
       const da = p.a - modeA;
       const db = p.okb - modeB;
       const distSq = dL * dL + da * da + db * db;
-      if (distSq <= bandwidthSq * 1.6) {
+      if (distSq <= bandwidthSq * 1.5) {
         const kernelW = p.weight * Math.exp(-distSq / (2 * bandwidthSq));
         shiftW += kernelW;
         sumL += p.L * kernelW;
@@ -219,7 +274,7 @@ export function extractDominantCenterColor(
   }
 
   // Stage 3: Final precision RGB centroid within tight converged OKLab mode radius
-  const finalRadiusSq = 0.068 * 0.068;
+  const finalRadiusSq = 0.056 * 0.056;
   let wTotal = 0;
   let rTotal = 0;
   let gTotal = 0;
@@ -268,83 +323,163 @@ export function createInitialStabilizerState(): StabilizerState {
   return {
     smoothedRgb: { r: 20, g: 27, b: 40 },
     lockedRgb: { r: 20, g: 27, b: 40 },
+    lastRawRgb: null,
     candidateSamples: [],
     hasInitialReading: false,
     focusStartedAtMs: null,
+    lastRevealAtMs: null,
   };
 }
 
 /**
- * Tracks raw camera target samples, locks onto a new object color once
- * 3 consecutive steady frames agree within perceptual OKLab tolerance,
- * and signals auto-lock once the focused item remains steady for 5 seconds.
+ * Tracks raw camera target samples with strict motion rejection and cooldowns:
+ *  - Rejects transitional/moving frames so rapid colors never flash on screen.
+ *  - Requires multi-frame steady agreement before revealing both the initial
+ *    reading (5 steady frames) and any subsequent object switch (7 steady frames
+ *    plus a 1.6s minimum cooldown).
+ *  - Computes an outlier-trimmed mean RGB for accurate, rock-solid detection.
+ *  - Signals auto-lock once the focused item remains steady for > 5 seconds.
  */
 export function stepColorStabilizer(
   state: StabilizerState,
   sampleRgb: RGB,
   nowMs: number = Date.now()
 ): StabilizerStepOutput {
-  if (!state.hasInitialReading) {
+  const frameToFrameDelta =
+    state.lastRawRgb === null ? 0 : computePerceptualDistance(sampleRgb, state.lastRawRgb);
+
+  // Reject unstable / mid-motion transitions before buffering candidate consensus
+  if (frameToFrameDelta > 6.2) {
     return {
       nextState: {
+        ...state,
         smoothedRgb: sampleRgb,
-        lockedRgb: sampleRgb,
+        lastRawRgb: sampleRgb,
         candidateSamples: [],
-        hasInitialReading: true,
-        focusStartedAtMs: nowMs,
       },
-      displayRgb: sampleRgb,
-      shouldTriggerReveal: true,
+      displayRgb: state.lockedRgb,
+      shouldTriggerReveal: false,
+      shouldAutoLock:
+        state.hasInitialReading &&
+        state.focusStartedAtMs !== null &&
+        nowMs - state.focusStartedAtMs >= AUTO_LOCK_FOCUS_MS,
+    };
+  }
+
+  // Initial acquisition: settle for INITIAL_SETTLE_FRAMES before locking the first color
+  if (!state.hasInitialReading) {
+    const prev = state.candidateSamples;
+    let nextCandidates: RGB[] = [sampleRgb];
+
+    if (prev.length > 0) {
+      const meanPrev = computeTrimmedMeanRgb(prev);
+      if (computePerceptualDistance(sampleRgb, meanPrev) < 6.0) {
+        nextCandidates = [...prev, sampleRgb];
+      }
+    }
+
+    if (nextCandidates.length >= INITIAL_SETTLE_FRAMES) {
+      const settledRgb = computeTrimmedMeanRgb(nextCandidates);
+      return {
+        nextState: {
+          smoothedRgb: settledRgb,
+          lockedRgb: settledRgb,
+          lastRawRgb: sampleRgb,
+          candidateSamples: [],
+          hasInitialReading: true,
+          focusStartedAtMs: nowMs,
+          lastRevealAtMs: nowMs,
+        },
+        displayRgb: settledRgb,
+        shouldTriggerReveal: true,
+        shouldAutoLock: false,
+      };
+    }
+
+    return {
+      nextState: {
+        ...state,
+        smoothedRgb: sampleRgb,
+        lastRawRgb: sampleRgb,
+        candidateSamples: nextCandidates,
+      },
+      displayRgb: state.lockedRgb,
+      shouldTriggerReveal: false,
       shouldAutoLock: false,
     };
   }
 
   const focusStart = state.focusStartedAtMs ?? nowMs;
-  const shiftFromLocked = computePerceptualDistance(sampleRgb, state.lockedRgb);
+  const shouldAutoLock = nowMs - focusStart >= AUTO_LOCK_FOCUS_MS;
+  const shiftFromLocked = computeFocusDistance(sampleRgb, state.lockedRgb);
 
-  // Hysteresis prevents jitter while allowing sensitive detection of nuanced shades
-  if (shiftFromLocked < 5.5) {
+  // Hysteresis + exposure-drift immunity keeps the current focused item rock-solid
+  if (shiftFromLocked < 10.5) {
     return {
       nextState: {
         ...state,
         smoothedRgb: sampleRgb,
+        lastRawRgb: sampleRgb,
         candidateSamples: [],
         focusStartedAtMs: focusStart,
       },
       displayRgb: state.lockedRgb,
       shouldTriggerReveal: false,
-      shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
+      shouldAutoLock,
+    };
+  }
+
+  // Enforce cooldown between liquid pours so rapid color changes cannot occur
+  const lastReveal = state.lastRevealAtMs ?? 0;
+  if (nowMs - lastReveal < REVEAL_COOLDOWN_MS) {
+    return {
+      nextState: {
+        ...state,
+        smoothedRgb: sampleRgb,
+        lastRawRgb: sampleRgb,
+        candidateSamples: [],
+        focusStartedAtMs: focusStart,
+      },
+      displayRgb: state.lockedRgb,
+      shouldTriggerReveal: false,
+      shouldAutoLock,
     };
   }
 
   const prevCandidates = state.candidateSamples;
   if (prevCandidates.length > 0) {
-    const pCount = prevCandidates.length;
-    const meanCandidate: RGB = {
-      r: Math.round(prevCandidates.reduce((s, c) => s + c.r, 0) / pCount),
-      g: Math.round(prevCandidates.reduce((s, c) => s + c.g, 0) / pCount),
-      b: Math.round(prevCandidates.reduce((s, c) => s + c.b, 0) / pCount),
-    };
-
-    if (computePerceptualDistance(sampleRgb, meanCandidate) < 7.0) {
+    const meanCandidate = computeTrimmedMeanRgb(prevCandidates);
+    if (computePerceptualDistance(sampleRgb, meanCandidate) < 5.8) {
       const nextSamples = [...prevCandidates, sampleRgb];
-      if (nextSamples.length >= 3) {
-        const count = nextSamples.length;
-        const avgRgb: RGB = {
-          r: Math.round(nextSamples.reduce((s, c) => s + c.r, 0) / count),
-          g: Math.round(nextSamples.reduce((s, c) => s + c.g, 0) / count),
-          b: Math.round(nextSamples.reduce((s, c) => s + c.b, 0) / count),
-        };
+      if (nextSamples.length >= SWITCH_SETTLE_FRAMES) {
+        const settledRgb = computeTrimmedMeanRgb(nextSamples);
+        // Double-check trimmed mean is genuinely distinct from the currently locked color
+        if (computeFocusDistance(settledRgb, state.lockedRgb) < 10.0) {
+          return {
+            nextState: {
+              ...state,
+              smoothedRgb: settledRgb,
+              lastRawRgb: sampleRgb,
+              candidateSamples: [],
+              focusStartedAtMs: focusStart,
+            },
+            displayRgb: state.lockedRgb,
+            shouldTriggerReveal: false,
+            shouldAutoLock,
+          };
+        }
 
         return {
           nextState: {
-            smoothedRgb: avgRgb,
-            lockedRgb: avgRgb,
+            smoothedRgb: settledRgb,
+            lockedRgb: settledRgb,
+            lastRawRgb: sampleRgb,
             candidateSamples: [],
             hasInitialReading: true,
             focusStartedAtMs: nowMs,
+            lastRevealAtMs: nowMs,
           },
-          displayRgb: avgRgb,
+          displayRgb: settledRgb,
           shouldTriggerReveal: true,
           shouldAutoLock: false,
         };
@@ -354,12 +489,13 @@ export function stepColorStabilizer(
         nextState: {
           ...state,
           smoothedRgb: sampleRgb,
+          lastRawRgb: sampleRgb,
           candidateSamples: nextSamples,
           focusStartedAtMs: focusStart,
         },
         displayRgb: state.lockedRgb,
         shouldTriggerReveal: false,
-        shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
+        shouldAutoLock,
       };
     }
   }
@@ -368,11 +504,12 @@ export function stepColorStabilizer(
     nextState: {
       ...state,
       smoothedRgb: sampleRgb,
+      lastRawRgb: sampleRgb,
       candidateSamples: [sampleRgb],
       focusStartedAtMs: focusStart,
     },
     displayRgb: state.lockedRgb,
     shouldTriggerReveal: false,
-    shouldAutoLock: nowMs - focusStart >= AUTO_LOCK_FOCUS_MS,
+    shouldAutoLock,
   };
 }

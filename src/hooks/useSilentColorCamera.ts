@@ -250,8 +250,8 @@ export function useSilentColorCamera(): SilentColorCameraState {
     if (status !== 'active') return;
 
     const canvas = offscreenCanvasRef.current ?? document.createElement('canvas');
-    canvas.width = 96;
-    canvas.height = 72;
+    canvas.width = 160;
+    canvas.height = 120;
     offscreenCanvasRef.current = canvas;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -273,13 +273,13 @@ export function useSilentColorCamera(): SilentColorCameraState {
         canvas.height
       );
 
-      // Skip initial black shutter-warmup frames during first 500ms
+      // Skip initial auto-exposure / shutter-warmup frames during first 700ms
       const elapsedSinceStart = performance.now() - streamStartTimeRef.current;
-      if (elapsedSinceStart < 500 && sample.luminance < 0.02) {
+      if (elapsedSinceStart < 700 && sample.luminance < 0.04) {
         return;
       }
 
-      if (sample.pixelCount > 0) {
+      if (sample.pixelCount > 0 && sample.confidence >= 0.25) {
         applySampleRgb(sample.rgb);
       }
     }, 100);
@@ -313,12 +313,15 @@ export function useSilentColorCamera(): SilentColorCameraState {
     const rgb = hexToRgb(hex);
     setFrozen(false);
     frozenRef.current = false;
+    const now = performance.now();
     stabilizerRef.current = {
       smoothedRgb: rgb,
       lockedRgb: rgb,
+      lastRawRgb: rgb,
       candidateSamples: [],
       hasInitialReading: true,
-      focusStartedAtMs: performance.now(),
+      focusStartedAtMs: now,
+      lastRevealAtMs: now,
     };
     setColor(buildDetectedColorInfo(rgb));
     setRevealCount((c) => c + 1);
